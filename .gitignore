@@ -1,0 +1,31 @@
+# 编译产物
+firmware/build/
+*.o
+*.d
+*.elf
+*.hex
+*.bin
+*.map
+*.su
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# 工具生成的回放文件
+out/
+
+# 编辑器 / IDE
+.vscode/
+.idea/
+*.uvoptx
+*.uvprojx
+.eide/
+*.bak
+*.orig
+
+# 系统
+Thumbs.db
+.DS_Store
+desktop.ini
