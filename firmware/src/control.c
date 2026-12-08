@@ -33,42 +33,37 @@
 #include "encoder.h"
 #include "board.h"
 #include "uart.h"
+#include "pid.h"
 
-/* ============ 你要调的都在这一节（7 个数字，DIFF_MAX 是自动算的） ============ */
+/* ============ 你要调的都在这一节（单位全部是 mm/s） ============ */
 
-/* 直道时左右轮的速度。0~1000，1000 = 全速。
- *
- * 350 你实测太快，200 又贴着死区（差速只能为 0）。
- * 折中取 300：比 350 慢 14%，还能拿出 50 的差速做修正。
- * 嫌快就 280（差速自动变 30），嫌慢就 320（差速 70）。 */
-#define SPEED_STRAIGHT   300
+/* 直道目标速度（毫米/秒）：200 ≈ 每秒 20cm。
+ * 编码器分辨率决定了下限，低于约 15mm/s 就没法稳。 */
+#define SPEED_STRAIGHT   200.0f
 
-/* 电机开始转的最低占空比。占空比低于它，轮子不转，写在代码里也没用。
- * 你实测出来是多少就填多少（1%~20% 都不转的话，填 250）。 */
-#define SPEED_MIN_RUN    250
+/* 转弯时：外侧轮快、内侧轮慢（mm/s） */
+#define SPEED_TURN_OUT   260.0f
+#define SPEED_TURN_IN    120.0f
 
-/* 转弯时：外侧轮快、内侧轮慢（千分比占空比）
- * 内侧 250 = 刚好在死区线上，再低就不转了 */
-#define SPEED_TURN_OUT   500
-#define SPEED_TURN_IN    250
+/* 差速公式：每 1 度偏角，两轮速度差多少 mm/s */
+#define DIFF_PER_DEG     2.0f
 
-/* 差速公式：每 1 度偏角，两轮差多少（千分比）
- * 2 表示偏 25 度就到顶（300 基准下顶是 50）。偏角小时修正更柔和。 */
-#define DIFF_PER_DEG     2
+/* 差速上限（mm/s）：慢轮目标 = 直道速度 - 这个值。
+ * 120 表示偏角很大时慢轮最慢到 80mm/s，不会停。 */
+#define DIFF_MAX         120.0f
 
-/* 差速上限：慢轮不能低于 SPEED_MIN_RUN，否则那个轮子直接停转。
- * 这里跟着 SPEED_STRAIGHT 自动算，不用手改：
- *   350 → 100（慢轮最低 250，还在转）
- *   300 →  50
- *   200 →   0（无法修正，只能直走） */
-#define DIFF_MAX         ((SPEED_STRAIGHT) > (SPEED_MIN_RUN) ? \
-                          ((SPEED_STRAIGHT) - (SPEED_MIN_RUN)) : 0)
+/* 安全上限：任何情况下不带超过这个速度（mm/s） */
+#define SPEED_MAX_MM_S   600.0f
 
 /* 偏角小于这个度数就当作直道，不修正（抖动抑制） */
 #define ANGLE_DEAD       2
 
 /* 看到弯之后先直行多少毫秒，再开始转（摄像头装在车头，需要等车头到弯口） */
 #define TURN_WAIT_MS     444
+
+/* 转弯动作最多持续多少毫秒。超过就认为转丢了，停车（防止原地转圈）。
+ * 90° 弯大约 1.5 秒转完，留点余量。 */
+#define TURN_RUN_MS      2500
 
 /* ================================================================ */
 
@@ -78,10 +73,11 @@
 #define VISION_WAIT_MS   200
 
 /* 内部状态 */
-static int16_t s_target[2];             /* 本桥两个轮子的目标（千分比） */
-static int16_t s_speed[2];              /* 实测速度，只用来上报，不参与控制 */
-static int16_t s_duty[2];
+static float   s_target[2];             /* 本桥两个轮子的目标速度（mm/s） */
+static int16_t s_speed[2];              /* 实测速度（mm/s），既上报也参与 PID */
+static int16_t s_duty[2];               /* PID 算出来的占空比，只用于上报 */
 static uint8_t s_input_ok;
+static pid_t   s_pid[2];                /* 每个轮子一个速度环 */
 
 #if CAR_IS_MASTER
 static asc_t    s_asc;                  /* 视觉A 的文本帧解析器 */
@@ -93,11 +89,18 @@ static link_t   s_link;                 /* 后桥收前桥发来的轮速 */
 #endif
 
 /* ------------------------------------------------------------------ */
-static int16_t limit(int32_t v)
+#if CAR_IS_MASTER
+static float f_clamp(float v, float lo, float hi)
 {
-    if (v >  SPEED_MAX_CMD) return  SPEED_MAX_CMD;
-    if (v < -SPEED_MAX_CMD) return -SPEED_MAX_CMD;
-    return (int16_t) v;
+    if (v > hi) return hi;
+    if (v < lo) return lo;
+    return v;
+}
+#endif
+
+static float f_abs(float v)
+{
+    return (v < 0.0f) ? -v : v;
 }
 
 #if CAR_IS_MASTER
@@ -123,7 +126,7 @@ void control_feed_byte(uint8_t byte, uint32_t now_ms)
 /* 前桥：把这一帧视觉数据变成左右两个轮子的速度                          */
 /* ------------------------------------------------------------------ */
 #if CAR_IS_MASTER
-static void think(uint32_t now_ms, int16_t *left, int16_t *right)
+static void think(uint32_t now_ms, float *left, float *right)
 {
     const uint8_t flag = s_asc.flag;
     int32_t ang = s_asc.ang;
@@ -144,45 +147,60 @@ static void think(uint32_t now_ms, int16_t *left, int16_t *right)
             return;
         }
 
-        int32_t diff = i_abs(ang) * DIFF_PER_DEG;
+        float diff = (float) i_abs(ang) * DIFF_PER_DEG;
         if (diff > DIFF_MAX) {
             diff = DIFF_MAX;
         }
 
         if (ang > 0) {                 /* 车头偏右：左轮慢、右轮快 → 向左修正 */
-            *left  = limit(SPEED_STRAIGHT - diff);
-            *right = limit(SPEED_STRAIGHT + diff);
+            *left  = f_clamp(SPEED_STRAIGHT - diff, 0.0f, SPEED_MAX_MM_S);
+            *right = f_clamp(SPEED_STRAIGHT + diff, 0.0f, SPEED_MAX_MM_S);
         } else {                       /* 车头偏左：右轮慢、左轮快 → 向右修正 */
-            *left  = limit(SPEED_STRAIGHT + diff);
-            *right = limit(SPEED_STRAIGHT - diff);
+            *left  = f_clamp(SPEED_STRAIGHT + diff, 0.0f, SPEED_MAX_MM_S);
+            *right = f_clamp(SPEED_STRAIGHT - diff, 0.0f, SPEED_MAX_MM_S);
         }
         return;
     }
 
-    /* ---------- ② 看到弯（1/2 锐角，3/4 直角） ---------- */
-    if (flag == 1 || flag == 2 || flag == 3 || flag == 4) {
-        const int8_t dir = (flag == 1 || flag == 3) ? +1 : -1;   /* +1 左弯 */
+    /* ---------- ② 看到弯（1/2 锐角，3/4 直角） ---------- *
+     *
+     * 分三段：
+     *   0 ~ 444ms           直走（等车头开到弯口）—— 期间即使线丢了也继续直走
+     *   444ms ~ +TURN_RUN   打方向转弯
+     *   超过 TURN_RUN       放弃转弯，停车（防止一直转圈）
+     */
+    if (s_turn_start_ms != 0) {
+        const uint32_t elapsed = now_ms - s_turn_start_ms;
 
-        if (s_turn_start_ms == 0) {    /* 刚看到弯：开始计时 */
-            s_turn_start_ms = now_ms;
-            s_turn_dir      = dir;
-        }
-
-        if ((uint32_t) (now_ms - s_turn_start_ms) < TURN_WAIT_MS) {
-            /* 还在等：保持直行，让车头开到弯口 */
-            *left  = SPEED_STRAIGHT;
+        if (elapsed < TURN_WAIT_MS) {
+            *left  = SPEED_STRAIGHT;    /* 保持直行，不许停 */
             *right = SPEED_STRAIGHT;
             return;
         }
 
-        /* 等够了：按弯的方向转 */
-        if (s_turn_dir > 0) {          /* 左弯：右轮快 */
-            *left  = SPEED_TURN_IN;
-            *right = SPEED_TURN_OUT;
-        } else {                       /* 右弯：左轮快 */
-            *left  = SPEED_TURN_OUT;
-            *right = SPEED_TURN_IN;
+        if (elapsed < TURN_WAIT_MS + TURN_RUN_MS) {
+            if (s_turn_dir > 0) {       /* 左弯：右轮快 */
+                *left  = SPEED_TURN_IN;
+                *right = SPEED_TURN_OUT;
+            } else {                    /* 右弯：左轮快 */
+                *left  = SPEED_TURN_OUT;
+                *right = SPEED_TURN_IN;
+            }
+            return;
         }
+
+        s_turn_start_ms = 0;            /* 转太久：放弃 */
+        *left  = 0;
+        *right = 0;
+        return;
+    }
+
+    if (flag == 1 || flag == 2 || flag == 3 || flag == 4) {
+        s_turn_start_ms = now_ms;       /* 开始计时 */
+        s_turn_dir      = (flag == 1 || flag == 3) ? +1 : -1;   /* +1 左弯 */
+
+        *left  = SPEED_STRAIGHT;        /* 第一帧先直走 */
+        *right = SPEED_STRAIGHT;
         return;
     }
 
@@ -193,19 +211,26 @@ static void think(uint32_t now_ms, int16_t *left, int16_t *right)
 #endif
 
 /* ------------------------------------------------------------------ */
-/* 执行：把一个目标值交给电机                                          */
+/* 执行：速度闭环。目标 mm/s → PID → 占空比 → 电机                      */
 /* ------------------------------------------------------------------ */
 static void drive(uint8_t i)
 {
-    const int16_t t = s_target[i];
+    const float t = s_target[i];
 
-    s_duty[i] = t;
-
-    if (t == 0) {
-        motor_brake(i);        /* 短接制动，别让车自己滑 */
-    } else {
-        motor_set(i, t);
+    /* 目标为 0：短接制动，并且把 PID 清零，
+     * 免得下次起步时它还记着上一次的积分，猛地一冲 */
+    if (f_abs(t) < 0.5f) {
+        pid_reset(&s_pid[i], 0.0f);
+        s_duty[i] = 0;
+        motor_brake(i);
+        return;
     }
+
+    /* 实测速度是「这一拍的增量」换算来的，直接用 */
+    const float duty = pid_update(&s_pid[i], t, (float) s_speed[i]);
+
+    s_duty[i] = (int16_t) duty;
+    motor_set(i, (int16_t) duty);
 }
 
 /* ------------------------------------------------------------------ */
@@ -222,18 +247,20 @@ void control_init(void)
 
     s_input_ok = 0;
     for (uint8_t i = 0; i < 2; i++) {
-        s_target[i] = 0;
+        s_target[i] = 0.0f;
         s_speed[i]  = 0;
         s_duty[i]   = 0;
+        pid_init(&s_pid[i], PID_KP, PID_KI, PID_KD, PID_OUT_LIMIT);
         motor_set(i, 0);
     }
 }
 
 void control_step(uint32_t now_ms)
 {
-    int16_t left  = 0;
-    int16_t right = 0;
+    float left  = 0.0f;
+    float right = 0.0f;
 
+    /* 先测速：编码器在这一拍走了多少 */
     for (uint8_t i = 0; i < 2; i++) {
         s_speed[i] = (int16_t) encoder_speed_mm_s(i);
     }
@@ -242,22 +269,22 @@ void control_step(uint32_t now_ms)
     /* 200ms 没收到一帧合法视觉数据 → 停车，不猜 */
     if (asc_is_timed_out(&s_asc, now_ms, VISION_WAIT_MS)) {
         s_input_ok = 0;
-        left = right = 0;
+        left = right = 0.0f;
     } else {
         s_input_ok = 1;
         think(now_ms, &left, &right);
     }
 
-    s_target[0] = limit(left);
-    s_target[1] = limit(right);
+    s_target[0] = left;
+    s_target[1] = right;
 
     /* 50Hz 把后桥两个轮子的目标发过去（两块板判断逻辑一样，
-     * 这里发的就是「算好的轮速」，后桥照着执行） */
+     * 这里发的是「算好的轮速 mm/s」，后桥照着执行） */
     if ((uint32_t) (now_ms - s_last_link_ms) >= LINK_PERIOD_MS) {
         uint8_t f[LINK_FRAME_LEN];
 
         s_last_link_ms = now_ms;
-        link_build(f, left, right, 0);
+        link_build(f, (int16_t) left, (int16_t) right, 0);
         uart_link_write(f, LINK_FRAME_LEN);
     }
 #else
@@ -267,12 +294,12 @@ void control_step(uint32_t now_ms)
     /* 后桥：60ms 没收到前桥的链路帧就停，绝不自作主张 */
     if (link_is_timed_out(&s_link, now_ms, LINK_TIMEOUT_MS)) {
         s_input_ok  = 0;
-        s_target[0] = 0;
-        s_target[1] = 0;
+        s_target[0] = 0.0f;
+        s_target[1] = 0.0f;
     } else {
         s_input_ok  = 1;
-        s_target[0] = limit(s_link.tgt_l);
-        s_target[1] = limit(s_link.tgt_r);
+        s_target[0] = (float) s_link.tgt_l;
+        s_target[1] = (float) s_link.tgt_r;
     }
 #endif
 
